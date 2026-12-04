@@ -363,6 +363,9 @@ fn replace_once(text: &str, anchor: &str, replacement: &str) -> Result<String> {
 }
 fn write_text(path: &Path, text: &str) -> Result<()> { fs::write(path, text).map_err(|e| e.to_string()) }
 
+// Disambiguates REQ_TYPE_GET_TELEMETRY_DATA from MeshCore 1.19+'s telemetry subscription push.
+const TELEMETRY_REPLY_ANCHOR: &str = "    uint8_t tlen = telemetry.getSize();\n    memcpy(&reply_data[4], telemetry.getBuffer(), tlen);";
+
 fn patch_gpio(work: &Path, p: &Profile) -> Result<()> {
     let main = work.join("examples/simple_repeater/main.cpp");
     let mesh = work.join("examples/simple_repeater/MyMesh.cpp");
@@ -390,7 +393,7 @@ fn patch_gpio(work: &Path, p: &Profile) -> Result<()> {
     let main_text = replace_once(&main_text, "board.begin();", &boot)?;
     let main_text = format!("#if defined(ESP32)\n#include <driver/gpio.h>\n#endif\n{main_text}");
     // Insert before the optional public-channel filter so private records never enter its response.
-    let mesh_text = replace_once(&mesh_text, "uint8_t tlen = telemetry.getSize();", &format!("{readings}uint8_t tlen = telemetry.getSize();"))?;
+    let mesh_text = replace_once(&mesh_text, TELEMETRY_REPLY_ANCHOR, &format!("{readings}{TELEMETRY_REPLY_ANCHOR}"))?;
     write_text(&main, &main_text)?;
     write_text(&mesh, &mesh_text)
 }
@@ -494,7 +497,7 @@ fn patch_sources(work: &Path, p: &Profile) -> Result<()> {
       }}
       return 4 + out;
     }}"#);
-        let text = replace_once(&text, "uint8_t tlen = telemetry.getSize();", &filter)?;
+        let text = replace_once(&text, TELEMETRY_REPLY_ANCHOR, &format!("    {filter}\n    memcpy(&reply_data[4], telemetry.getBuffer(), tlen);"))?;
         write_text(&path, &text)?;
     }
     Ok(())
@@ -737,7 +740,7 @@ mod tests {
         let role = work.join("examples/simple_repeater");
         fs::create_dir_all(&role).unwrap();
         fs::write(role.join("main.cpp"), "void setup() { board.begin(); }").unwrap();
-        fs::write(role.join("MyMesh.cpp"), "} else if (strcmp((char *)data, _prefs.guest_password) == 0) {}\nperm_mask = 0x00;\nuint8_t tlen = telemetry.getSize();").unwrap();
+        fs::write(role.join("MyMesh.cpp"), "} else if (strcmp((char *)data, _prefs.guest_password) == 0) {}\nperm_mask = 0x00;\n    uint8_t tlen = telemetry.getSize();\n    memcpy(&reply_data[4], telemetry.getBuffer(), tlen);\n          uint8_t tlen = telemetry.getSize();\n          memcpy(reply_data, &c->extra.sensor.push_tag, 4);").unwrap();
         let mut p = gpio_profile();
         p.public_telemetry = true;
         p.gpio.push(Gpio { pin: 5, channel: 101, visibility: Visibility::Public, ..Default::default() });
@@ -758,6 +761,8 @@ mod tests {
         assert!(!mesh.contains("addDigitalInput(103"));
         assert!(!mesh.contains("data[0] == 0 ||"));
         assert!(mesh.contains("type != 136"));
+        assert_eq!(mesh.matches("memcpy(reply_data, &c->extra.sensor.push_tag, 4);").count(), 1);
+        assert_eq!(mesh.matches("if (sender->isAdmin()) telemetry.addDigitalInput(100").count(), 1);
         fs::remove_dir_all(&work).unwrap();
     }
     #[test] fn incompatible_source_is_rejected_before_writing() {
